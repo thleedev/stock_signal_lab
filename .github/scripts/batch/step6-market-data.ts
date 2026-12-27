@@ -33,7 +33,12 @@ interface Collected {
   source: string;
   /** 실현변동성 계산에 쓸 종가 시계열 (KOSPI 만 채운다) */
   series?: number[];
+  /** 조회 구간 전체 (오름차순). 채워지면 최신값만이 아니라 전 구간을 저장해 빈 기간을 메운다 */
+  history?: { date: string; value: number }[];
 }
+
+/** 끊긴 소스가 복구됐을 때 빈 기간을 메울 수 있도록 넉넉히 받는 달력일 수 */
+const HISTORY_DAYS = 150;
 
 /**
  * KST(UTC+9) 기준 날짜(YYYY-MM-DD). 실행 머신 타임존에 의존하지 않습니다.
@@ -99,20 +104,20 @@ async function collectOne(spec: IndicatorSpec, source = spec.source): Promise<Co
 
   if (source.kind === 'kofia_credit') {
     // derive(ma200_diff) 판정용 통계는 step13 이 DB 이력으로 계산하므로
-    // 여기서는 최근 값만 있으면 된다. 40일이면 prev·change_pct 산출에 충분하다.
-    const points = await fetchCreditBalance(daysAgo(40), to);
+    // 여기서는 빈 기간을 메울 만큼만 받는다.
+    const points = await fetchCreditBalance(daysAgo(HISTORY_DAYS), to);
     const last = points[points.length - 1];
     if (!last) throw new Error(`${spec.key}: FreeSIS 관측치 없음`);
     const prev = points.length >= 2 ? points[points.length - 2].value : null;
-    return { date: last.date, value: last.value, prev, source: 'kofia' };
+    return { date: last.date, value: last.value, prev, source: 'kofia', history: points };
   }
 
   if (source.kind === 'naver_bond') {
-    const points = await fetchNaverBondDaily(source.code, daysAgo(40));
+    const points = await fetchNaverBondDaily(source.code, daysAgo(HISTORY_DAYS));
     const last = points[points.length - 1];
     if (!last) throw new Error(`${spec.key}: 네이버 채권 관측치 없음`);
     const prev = points.length >= 2 ? points[points.length - 2].value : null;
-    return { date: last.date, value: last.value, prev, source: 'naver' };
+    return { date: last.date, value: last.value, prev, source: 'naver', history: points };
   }
 
   throw new Error(`${spec.key}: 이 step 이 다루지 않는 소스 ${source.kind}`);
@@ -122,6 +127,8 @@ export async function runStep6MarketData(): Promise<{ errors: string[]; collecte
   log('step6', '시황 지표 수집 시작');
   const errors: string[] = [];
   const rows: IndicatorRow[] = [];
+  // 최신값 이전의 과거 관측치. 수집 성공률 판정(rows 기준)을 부풀리지 않도록 따로 모은다.
+  const pastRows: IndicatorRow[] = [];
   const collectedAt = new Date().toISOString();
   const seriesByKey: Record<string, number[]> = {};
 
@@ -174,6 +181,20 @@ export async function runStep6MarketData(): Promise<{ errors: string[]; collecte
       source: got.source,
       collected_at: collectedAt,
     });
+    // 첫 관측치는 전일 값을 알 수 없어 건너뛴다 — 기존 행의 prev_value 를 null 로 덮지 않기 위함이다.
+    const history = got.history ?? [];
+    for (let k = 1; k < history.length - 1; k++) {
+      const prev = history[k - 1].value;
+      pastRows.push({
+        date: history[k].date,
+        indicator_type: spec.key,
+        value: history[k].value,
+        prev_value: prev,
+        change_pct: changePct(history[k].value, prev),
+        source: got.source,
+        collected_at: collectedAt,
+      });
+    }
   }
 
   // 파생 지표
@@ -213,7 +234,7 @@ export async function runStep6MarketData(): Promise<{ errors: string[]; collecte
   if (rows.length > 0) {
     const { error } = await supabase
       .from('market_indicators')
-      .upsert(rows, { onConflict: 'date,indicator_type' });
+      .upsert([...pastRows, ...rows], { onConflict: 'date,indicator_type' });
     if (error) {
       errors.push(`step6 upsert: ${error.message}`);
       log('step6', `upsert 오류: ${error.message}`);

@@ -1,38 +1,17 @@
 /**
- * 코스피 전체 일별 투자자 순매수 수집 — 네이버 investorDealTrendDay.
+ * 코스피 전체 일별 투자자 순매수 수집 — 네이버 모바일 지수 API.
  *
- * https://finance.naver.com/sise/investorDealTrendDay.naver?bizdate=YYYYMMDD
+ * https://m.stock.naver.com/api/index/KOSPI/trend?bizdate=YYYYMMDD
+ *   → {"bizdate":"20260917","personalValue":"+3,020","foreignValue":"-22,546","institutionalValue":"+2,480"}
  *
  * 이 파일은 다른 파일을 import 하지 않습니다 (배치·웹 공유 제약).
  *
- * 2026-08-17 bizdate=20260814 실측 확인 결과, 계획 브리프의 가정과 실제 마크업이
- * 다음 세 가지 지점에서 어긋났습니다.
+ * 이전 소스인 finance.naver.com/sise/investorDealTrendDay.naver 는 2026-09-18 부터
+ * HTTP 410 으로 폐기됐습니다. 2025-06-02 ~ 2026-09-16 중 11영업일을 대조해 새 API 가
+ * 기존 적재값과 개인·외국인·기관 모두 일치함을 확인했습니다 (단위 억원).
  *
- * 1. 클래스명이 `tb_status2` 가 아니라 `type_1` 이며, 데이터 행을 식별할 앵커는
- *    날짜 셀의 `class="date2"` 입니다.
- * 2. 날짜가 4자리 연도(`2026.08.14`)가 아니라 2자리 연도(`26.08.14`)로 옵니다.
- *    앞에 "20"을 붙여 복원합니다.
- * 3. 열 순서는 브리프 가정과 같습니다 — 날짜, 개인, 외국인, 기관계 순이고
- *    이어서 기관 세부 6열(금융투자·보험·투신·은행·기타금융기관·연기금등)과
- *    기타법인 1열이 더 옵니다. 카탈로그가 쓰지 않는 기관 세부·기타법인 열은
- *    파싱하지 않습니다.
- *
- *    이 순서의 확정 근거는 헤더-데이터 위치 대응입니다. 테이블 상단에
- *    `<col>` 11개가 순서대로 선언되고, 헤더 행(`<th>날짜/개인/외국인/기관계/...`)과
- *    데이터 행(`<td>`)은 같은 열 집합을 공유하는 하나의 표이므로 n 번째 `<th>`
- *    와 n 번째 `<td>` 는 표 렌더링 규칙상 항상 같은 열입니다 — 순서를 바꾸면
- *    표 자체가 깨집니다. 브리프가 함께 제시했던 "개인+외국인+기관계+기타법인=0"
- *    항등식은 보조 확인일 뿐 이 순서를 확정하지 못합니다. 덧셈은 교환법칙이
- *    성립해 네 값을 어떤 순서로 배정해도, 세 열을 순환 치환해도 합은 그대로
- *    0이므로 열이 뒤바뀐 코드도 이 검증을 동일하게 통과합니다. 재검증할 때는
- *    항등식이 아니라 실제 응답의 `<th>` 순서와 `<td>` 순서를 직접 대조해야 합니다.
- *
- * 페이지 상단에 "(단위:억원)" 이 명시되어 있어 shared/market/catalog.ts 의
- * FOREIGN_NET·INSTITUTION_NET 저장 단위(won_100m, 억원)와 일치합니다. 값을
- * 변환하지 않고 소스가 주는 그대로 저장합니다.
- *
- * bizdate 에 휴장일(주말·공휴일)을 넣어도 오류 없이 직전 거래일부터 10영업일을
- * 채워 줍니다 (bizdate=20260816 일요일로 실측 확인, 26.08.14 금요일부터 반환).
+ * 호출당 하루치만 오며, 휴장일·미래·개장 전 날짜는 오류가 아니라 세 값이 모두 "0" 으로
+ * 옵니다. 그대로 저장하면 가짜 수급 0 이 쌓이므로 null 로 걸러냅니다.
  */
 
 export interface InvestorRow {
@@ -42,64 +21,78 @@ export interface InvestorRow {
   institution_net: number;
 }
 
-/**
- * 숫자 문자열을 억원 단위 숫자로. 쉼표와 부호를 처리한다.
- *
- * `&minus;`·유니코드 마이너스(`−`, U+2212) 대비 분기는 방어적으로 넣었으며
- * 2026-08-17 실측 응답에서는 ASCII 하이픈만 나와 이 경로가 실행되지 않았다.
- * export 해 별도 단위 테스트로 이 분기를 검증한다.
- */
-export function toNum(raw: string): number | null {
-  const cleaned = raw.replace(/[,\s]/g, '').replace(/&minus;|−/g, '-');
+/** 숫자 문자열을 억원 단위 숫자로. 쉼표와 부호를 처리한다. */
+export function toNum(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[,\s]/g, '').replace(/−/g, '-');
+  if (cleaned === '') return null;
   const v = Number(cleaned);
   return Number.isFinite(v) ? v : null;
 }
 
 /**
- * 네이버 응답 HTML 에서 일자별 순매수를 뽑는다.
- *
- * 날짜 셀(`<td class="date2">26.08.14</td>`)을 앵커로 삼아 바로 뒤이은
- * 개인·외국인·기관계 3개 `<td>` 값만 읽는다. 헤더 행은 `<th>` 태그이고
- * `date2` 클래스를 갖지 않으므로 이 정규식에 걸리지 않는다.
+ * 하루치 응답을 파싱한다. 거래가 없는 날이면 null.
+ * 형식이 다르거나 다른 날짜가 오면 예외 — 스펙 변경을 휴장일로 오인하지 않기 위함이다.
  */
-export function parseInvestorHtml(html: string): InvestorRow[] {
-  const out: InvestorRow[] = [];
-  const rowRe =
-    /<td class="date2">(\d{2})\.(\d{2})\.(\d{2})<\/td>\s*<td[^>]*>([-\d,]+)<\/td>\s*<td[^>]*>([-\d,]+)<\/td>\s*<td[^>]*>([-\d,]+)<\/td>/g;
-  let m: RegExpExecArray | null;
-  while ((m = rowRe.exec(html)) !== null) {
-    const date = `20${m[1]}-${m[2]}-${m[3]}`;
-    const individual = toNum(m[4]);
-    const foreign = toNum(m[5]);
-    const institution = toNum(m[6]);
-    if (individual === null || foreign === null || institution === null) continue;
-    out.push({
-      date,
-      individual_net: individual,
-      foreign_net: foreign,
-      institution_net: institution,
-    });
+export function parseInvestorTrend(json: unknown, bizdate: string): InvestorRow | null {
+  const r = (json ?? {}) as Record<string, unknown>;
+  const individual = toNum(r.personalValue);
+  const foreign = toNum(r.foreignValue);
+  const institution = toNum(r.institutionalValue);
+  if (r.bizdate !== bizdate || individual === null || foreign === null || institution === null) {
+    throw new Error(`네이버 수급 응답 형식 이상 (bizdate=${bizdate})`);
+  }
+  if (individual === 0 && foreign === 0 && institution === 0) return null;
+  return {
+    date: `${bizdate.slice(0, 4)}-${bizdate.slice(4, 6)}-${bizdate.slice(6, 8)}`,
+    individual_net: individual,
+    foreign_net: foreign,
+    institution_net: institution,
+  };
+}
+
+/** from~to(YYYY-MM-DD, 양끝 포함) 사이 평일을 YYYYMMDD 로 나열한다. */
+export function weekdaysBetween(from: string, to: string): string[] {
+  const out: string[] = [];
+  const end = Date.parse(`${to}T00:00:00Z`);
+  for (let t = Date.parse(`${from}T00:00:00Z`); t <= end; t += 86400000) {
+    const d = new Date(t);
+    if (d.getUTCDay() === 0 || d.getUTCDay() === 6) continue;
+    out.push(d.toISOString().slice(0, 10).replace(/-/g, ''));
   }
   return out;
 }
 
-/**
- * bizdate(YYYYMMDD) 기준 최근 10영업일 수급을 가져온다.
- *
- * 파싱 결과가 0건이면 차단이나 마크업 변경으로 조용히 데이터가 끊긴 것일 수
- * 있으므로 예외를 던진다 — 0건을 정상 완료로 삼키면 이 저장소에 이미 있었던
- * "크롤러가 차단과 정상 파싱 0건을 구분하지 못해 멈춘" 사고가 반복된다.
- */
-export async function fetchInvestorDaily(bizdate: string): Promise<InvestorRow[]> {
-  const url = `https://finance.naver.com/sise/investorDealTrendDay.naver?bizdate=${bizdate}`;
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://finance.naver.com/' },
+async function fetchInvestorDay(bizdate: string): Promise<InvestorRow | null> {
+  const res = await fetch(`https://m.stock.naver.com/api/index/KOSPI/trend?bizdate=${bizdate}`, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
     signal: AbortSignal.timeout(20000),
   });
   if (!res.ok) throw new Error(`네이버 수급 HTTP ${res.status} (bizdate=${bizdate})`);
-  const buf = await res.arrayBuffer();
-  const html = new TextDecoder('euc-kr').decode(buf);
-  const rows = parseInvestorHtml(html);
-  if (rows.length === 0) throw new Error(`네이버 수급 파싱 0건 (bizdate=${bizdate})`);
-  return rows;
+  return parseInvestorTrend(await res.json(), bizdate);
+}
+
+/**
+ * from~to 구간의 일별 수급을 오름차순으로 가져온다.
+ * 실패한 날짜는 errors 로 돌려주고 나머지는 살린다.
+ */
+export async function fetchInvestorRange(
+  from: string,
+  to: string,
+): Promise<{ rows: InvestorRow[]; errors: string[] }> {
+  const rows: InvestorRow[] = [];
+  const errors: string[] = [];
+  const days = weekdaysBetween(from, to);
+  const CONCURRENCY = 5;
+  for (let i = 0; i < days.length; i += CONCURRENCY) {
+    const settled = await Promise.allSettled(days.slice(i, i + CONCURRENCY).map(fetchInvestorDay));
+    for (const s of settled) {
+      if (s.status === 'rejected') {
+        errors.push(s.reason instanceof Error ? s.reason.message : String(s.reason));
+      } else if (s.value) {
+        rows.push(s.value);
+      }
+    }
+  }
+  return { rows, errors };
 }

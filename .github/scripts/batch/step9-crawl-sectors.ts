@@ -74,8 +74,7 @@ export async function crawlSectors(supabase: SupabaseClient): Promise<void> {
 
   const groups = await fetchIndustryGroups();
   if (groups.length === 0) {
-    console.error('[step9] 업종 목록을 받지 못했습니다. 수집을 중단합니다.');
-    return;
+    throw new Error('업종 목록을 받지 못했습니다');
   }
   const expected = groups.reduce((sum, g) => sum + (g.totalCount ?? 0), 0);
   console.log(`[step9] 업종 ${groups.length}개, 예상 종목 ${expected}개`);
@@ -88,32 +87,32 @@ export async function crawlSectors(supabase: SupabaseClient): Promise<void> {
   }
 
   if (sectorBySymbol.size === 0) {
-    console.error('[step9] 수집된 매핑이 없습니다. 기존 값을 보존하고 중단합니다.');
-    return;
+    throw new Error('수집된 업종 매핑이 없습니다');
   }
 
   // 예상치의 절반도 못 모았다면 외부 API 가 불안정한 상황입니다.
   // 이때 갱신을 강행하면 멀쩡한 값이 사라지므로 중단합니다.
   if (expected > 0 && sectorBySymbol.size < expected * 0.5) {
-    console.error(
-      `[step9] 수집량이 예상의 절반 미만입니다(${sectorBySymbol.size}/${expected}). 갱신하지 않습니다.`
-    );
-    return;
+    throw new Error(`업종 수집량이 예상의 절반 미만입니다 (${sectorBySymbol.size}/${expected})`);
   }
 
   console.log(`[step9] 매핑 ${sectorBySymbol.size}종목 확보, stock_info 갱신을 시작합니다`);
 
   // stock_info 에 이미 있는 종목만 갱신합니다. 신규 종목 등록은 다른 배치가 맡습니다.
-  const { data: existing, error: readError } = await supabase
-    .from('stock_info')
-    .select('symbol, sector');
-
-  if (readError) {
-    console.error('[step9] stock_info 조회 실패:', readError.message);
-    return;
+  // max_rows(1000) 때문에 나눠 읽는다 — 이전에는 앞쪽 1,000종목만 갱신됐다.
+  const existing: { symbol: string; sector: string | null }[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from('stock_info')
+      .select('symbol, sector')
+      .order('symbol', { ascending: true })
+      .range(from, from + 999);
+    if (error) throw new Error(`stock_info 조회 실패: ${error.message}`);
+    existing.push(...((data ?? []) as { symbol: string; sector: string | null }[]));
+    if ((data ?? []).length < 1000) break;
   }
 
-  const updates = (existing ?? [])
+  const updates = existing
     .map((row) => ({ symbol: row.symbol as string, current: row.sector as string | null }))
     .filter(({ symbol, current }) => {
       const next = sectorBySymbol.get(symbol);

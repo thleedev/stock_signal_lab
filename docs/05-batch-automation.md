@@ -50,8 +50,8 @@ Vercel Cron 무료 플랜 한도와 함수 10초 타임아웃 제약 때문에 2
 | step6 시황 | `step6-market-data.ts` | Yahoo 11종 + FRED 2종(HY_SPREAD·YIELD_CURVE) + CNN Fear&Greed | Yahoo·FRED·CNN | `market_indicators` |
 | step7 이벤트 | `step7-events.ts` | `cron/market-events` → `cron/market-score` 순차 위임 (이벤트 반영 순서 보장) | Vercel API | `market_events`, `market_score_history` (간접) |
 | step8 정리 | `step8-cleanup.ts` | `daily_prices` 2년 초과 행 삭제 (Supabase 무료 500MB 유지) | 없음 | `daily_prices` |
-| step9 섹터 | `step9-crawl-sectors.ts` | KRX 업종-종목 매핑. KOSPI(`STK`)만 수집 | KRX MDCSTAT03501 | `stock_sectors` |
-| step10 테마 | `step10-crawl-themes.ts` | 네이버 테마 크롤(EUC-KR) → momentum_score 정규화, 상위 10% `is_hot`, 주도주 판별 | 네이버 HTML | `stock_themes`, `theme_stocks` |
+| step9 섹터 | `step9-crawl-sectors.ts` | 네이버 업종별 종목을 순회해 업종 매핑 갱신 | 네이버 모바일 API | `stock_info.sector` |
+| step10 테마 | `step10-crawl-themes.ts` | 전체 테마 등락률 저장, 상위 40개는 구성 종목까지 저장. 상위 4개 `is_hot`, 주도주 판별. 날짜는 시세 기준일 | 네이버 모바일 API | `stock_themes`, `theme_stocks` |
 
 실패 정책은 두 겹입니다. step1~4는 오류를 `errors` 배열에 모으고 계속 진행하며, step5~10은 개별 catch로 감싸 전체 배치를 중단하지 않습니다. 예외가 배치 전체를 넘어서면 `batch_runs`에 failed를 기록하고 종료 코드 1로 마칩니다. 별도 공휴일 스킵 로직은 없어 휴일에도 배치가 실행되며, step1은 대상일 캔들 부재로 전량 실패 카운트가 됩니다.
 

@@ -318,7 +318,7 @@ export const CATALOG: Record<string, IndicatorSpec> = {
     maxStaleDays: 3,
   },
   // KR_3Y 는 설계 시점에 ECOS 인증키 대기로 비활성이었다. 2026-08-20 실측으로
-  // 네이버 금융 marketindex(IRR_GOVT03Y)가 무키로 2009년까지 소급 제공됨을
+  // 네이버 채권 시세가 무키로 과거까지 소급 제공됨을
   // 확인해 소스를 교체하고 활성화했다. 기존 데이터는 배치가 ^IRX(미국 13주),
   // 실시간이 122630.KS(KODEX 레버리지)를 같은 키에 넣어 079 에서 전량 삭제됐다.
   KR_3Y: {
@@ -326,7 +326,7 @@ export const CATALOG: Record<string, IndicatorSpec> = {
     label: '국고채 3년',
     layer: 'domestic',
     enabled: true,
-    source: { kind: 'naver_bond', code: 'IRR_GOVT03Y' },
+    source: { kind: 'naver_bond', code: 'KR3YT=RR' },
     unit: 'percent',
     direction: 1,
     thresholds: { unit: 'percent', levels: [3.2, 3.8, 4.5] },

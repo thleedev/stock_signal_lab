@@ -3,7 +3,9 @@ import { log } from '../shared/logger.js';
 import { calcCompositeScore } from '../../../web/src/lib/scoring/composite-score.js';
 
 const SCORE_CHUNK = 200; // 스코어 upsert 청크 크기
-const PRICE_PAGE = 1000; // Supabase max_rows 제한 (1000) — 초과 시 루프가 조기 종료됨
+// 90일 = 최대 65거래일. 15종목 × 65행 = 975행으로 Supabase max_rows(1000) 아래에 머문다.
+const PRICE_SYMBOLS = 15;
+const PRICE_CONCURRENCY = 6;
 
 // ─── 우선주 보정 헬퍼 ──────────────────────────────────────────────────────
 /**
@@ -108,19 +110,22 @@ export async function runStep4Scoring(opts: { date: string }): Promise<{ scored:
     const symbols = cacheRows.map(r => r.symbol as string);
     const since = new Date(Date.now() - 90 * 86400000).toISOString().slice(0, 10);
 
-    // daily_prices 전체를 pagination으로 한 번에 읽어 priceMap 구성
-    // (청크별 IN 쿼리 대신 range pagination → 쿼리 횟수 대폭 감소)
+    // 종목 묶음별로 (symbol, date) 인덱스를 타고 읽는다.
+    // 이전에는 90일치 약 21만 행을 날짜순 offset 으로 넘겨 읽었는데, 페이지마다 전체를
+    // 훑고 정렬해 statement timeout 이 났고, 동일 날짜 안의 순서가 정해지지 않아
+    // 페이지 경계에서 행이 중복·누락될 수 있었다.
     const priceMap = new Map<string, { date: string; open: number; high: number; low: number; close: number; volume: number }[]>();
-    let priceFrom = 0;
-    while (true) {
-      const { data: priceRows, error: priceErr } = await supabase
+    const loadPrices = async (chunk: string[]) => {
+      const { data, error } = await supabase
         .from('daily_prices')
         .select('symbol, date, open, high, low, close, volume')
+        .in('symbol', chunk)
         .gte('date', since)
-        .order('date', { ascending: true })
-        .range(priceFrom, priceFrom + PRICE_PAGE - 1);
-      if (priceErr) throw new Error(`daily_prices 조회 실패: ${priceErr.message}`);
-      for (const p of priceRows ?? []) {
+        .order('symbol', { ascending: true })
+        .order('date', { ascending: true });
+      if (error) throw new Error(`daily_prices 조회 실패: ${error.message}`);
+      if ((data ?? []).length >= 1000) throw new Error('daily_prices 조회가 1000행 상한에 닿아 잘렸을 수 있음');
+      for (const p of data ?? []) {
         const arr = priceMap.get(p.symbol as string) ?? [];
         arr.push({
           date: p.date as string,
@@ -132,8 +137,11 @@ export async function runStep4Scoring(opts: { date: string }): Promise<{ scored:
         });
         priceMap.set(p.symbol as string, arr);
       }
-      if (!priceRows || priceRows.length < PRICE_PAGE) break;
-      priceFrom += PRICE_PAGE;
+    };
+    const priceChunks: string[][] = [];
+    for (let i = 0; i < symbols.length; i += PRICE_SYMBOLS) priceChunks.push(symbols.slice(i, i + PRICE_SYMBOLS));
+    for (let i = 0; i < priceChunks.length; i += PRICE_CONCURRENCY) {
+      await Promise.all(priceChunks.slice(i, i + PRICE_CONCURRENCY).map(loadPrices));
     }
     log('step4', `일봉 데이터 로드 완료: ${priceMap.size}종목`);
 
